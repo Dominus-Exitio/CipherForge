@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Хранилище и ключи не должны попадать в облачные бэкапы и переноситься на другое устройство:
+     приватные ключи всё равно зашифрованы ключом Android Keystore этого телефона и на другом не расшифруются.
+     Для переноса заметок есть зашифрованная резервная копия внутри приложения. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

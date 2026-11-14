@@ -1,53 +1,64 @@
 package com.cipherforge.viewmodel
 
+import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.ViewModel
-import com.cipherforge.crypto.KeyCodec
+import com.cipherforge.crypto.KeyAlgorithm
 import com.cipherforge.crypto.RsaCipher
-import java.security.KeyPair
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
- * Практический сценарий: "мой ключ" генерируется один раз и используется для приёма
- * сообщений (им шифруют тебе), "ключ получателя" вставляется вручную или сканируется
- * по QR — им шифруется то, что отправляешь ты. Расшифровка всегда идёт своим приватным ключом.
+ * RSA-переписка (гибридное шифрование). Мой ключ берётся из «Моих ключей» (сохраняется
+ * между запусками), ключ получателя — из контактов, вставкой или по QR.
+ * При расшифровке приложение само перебирает все мои RSA-ключи.
  */
-class RsaViewModel : ViewModel() {
+class RsaViewModel(application: Application) : BaseViewModel(application) {
 
-    var keyPair by mutableStateOf<KeyPair?>(null)
-        private set
-    var recipientPublicKeyInput by mutableStateOf("")
+    val peer = PeerKeyState(KeyAlgorithm.RSA)
+    var myKeyId by mutableStateOf<Long?>(null)
     var inputText by mutableStateOf("")
     var outputText by mutableStateOf("")
         private set
-    var errorText by mutableStateOf<String?>(null)
+    var status by mutableStateOf<String?>(null)
         private set
 
-    val myPublicKeyEncoded: String?
-        get() = keyPair?.let { KeyCodec.encodePublicKey(it.public) }
-
-    fun generateKeys() {
-        keyPair = RsaCipher.generateKeyPair()
+    fun createKey() = launchTask {
+        myKeyId = keys.generate("", KeyAlgorithm.RSA)
+        status = "Создан новый RSA-2048 ключ"
     }
 
-    fun encrypt() = runOperation {
-        val publicKey = KeyCodec.decodePublicKey(recipientPublicKeyInput.trim(), "RSA")
-        RsaCipher.encryptHybrid(inputText, publicKey)
-    }
-
-    fun decrypt() = runOperation {
-        val kp = keyPair ?: error("Сначала сгенерируй свой ключ")
-        RsaCipher.decryptHybrid(inputText, kp.private)
-    }
-
-    private inline fun runOperation(block: () -> String) {
-        errorText = null
-        outputText = try {
-            block()
-        } catch (e: Exception) {
-            errorText = "Ошибка: ${e.message}"
-            ""
+    fun encrypt() {
+        val pub = peer.publicKey
+        if (pub == null) { error = peer.pasteProblem ?: "Выбери или вставь ключ получателя"; return }
+        if (inputText.isEmpty()) { error = "Введи сообщение"; return }
+        launchTask {
+            outputText = withContext(Dispatchers.Default) { RsaCipher.encryptHybrid(inputText, pub) }
+            status = "Зашифровано для: ${peer.displayName}. Прочитать сможет только владелец ключа."
         }
+    }
+
+    fun decrypt() {
+        if (inputText.isBlank()) { error = "Вставь зашифрованное сообщение"; return }
+        launchTask {
+            val candidates = keys.loadMyKeys().filter { it.algorithm == KeyAlgorithm.RSA }
+                .sortedByDescending { it.id == myKeyId }
+            if (candidates.isEmpty()) throw IllegalStateException("У тебя ещё нет RSA-ключа — сообщение тебе не могли зашифровать")
+            for (k in candidates) {
+                val pk = keys.privateKey(k.id)
+                val plain = withContext(Dispatchers.Default) { runCatching { RsaCipher.decryptHybrid(inputText, pk) }.getOrNull() }
+                if (plain != null) {
+                    outputText = plain
+                    status = "Расшифровано ключом «${k.label}»"
+                    return@launchTask
+                }
+            }
+            throw IllegalArgumentException("Ни один из твоих RSA-ключей не подошёл")
+        }
+    }
+
+    fun useOutputAsInput() {
+        if (outputText.isNotEmpty()) { inputText = outputText; outputText = ""; status = null }
     }
 }

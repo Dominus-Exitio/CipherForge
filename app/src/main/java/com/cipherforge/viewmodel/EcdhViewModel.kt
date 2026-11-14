@@ -1,76 +1,93 @@
 package com.cipherforge.viewmodel
 
+import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.ViewModel
-import com.cipherforge.crypto.AesCipher
+import com.cipherforge.crypto.AeadAlgorithm
 import com.cipherforge.crypto.EcdhKeyExchange
-import com.cipherforge.crypto.KeyCodec
-import java.security.KeyPair
-import javax.crypto.spec.SecretKeySpec
+import com.cipherforge.crypto.KeyAlgorithm
+import com.cipherforge.crypto.RawKeyCipher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
- * Практический сценарий обмена ключами (ECDH): генерируешь свой ключ, передаёшь
- * свой публичный ключ собеседнику любым каналом (сообщение, почта, QR — в будущем),
- * вставляешь присланный им публичный ключ — и обе стороны независимо получают
- * один и тот же общий AES-ключ.
+ * ECDH-переписка: мой EC-ключ + публичный ключ собеседника → общий ключ (HKDF),
+ * одинаковый на обоих телефонах. Для защиты от подмены ключа показывается
+ * «код безопасности», который собеседники сверяют голосом.
  */
-class EcdhViewModel : ViewModel() {
+class EcdhViewModel(application: Application) : BaseViewModel(application) {
 
-    var myKeyPair by mutableStateOf<KeyPair?>(null)
-        private set
-    var theirPublicKeyInput by mutableStateOf("")
-    var sharedKey by mutableStateOf<SecretKeySpec?>(null)
-        private set
+    val peer = PeerKeyState(KeyAlgorithm.EC)
+    var myKeyId by mutableStateOf<Long?>(null)
+    var algorithm by mutableStateOf(settings.defaultAead)
     var inputText by mutableStateOf("")
     var outputText by mutableStateOf("")
         private set
-    var errorText by mutableStateOf<String?>(null)
+
+    private var sharedKey: ByteArray? = null
+    var safetyCode by mutableStateOf<String?>(null)
         private set
+    var agreedWith by mutableStateOf<String?>(null)
+        private set
+    /** Отпечатки ключей, для которых согласован текущий общий ключ — чтобы сбросить его при смене. */
+    private var agreedFor: Pair<Long?, String?>? = null
 
-    val myPublicKeyEncoded: String?
-        get() = myKeyPair?.let { KeyCodec.encodePublicKey(it.public) }
+    val isAgreed: Boolean
+        get() = sharedKey != null && agreedFor == (myKeyId to peer.fingerprint) && safetyCode != null
 
-    fun generateMyKeyPair() {
-        myKeyPair = EcdhKeyExchange.generateKeyPair()
-        sharedKey = null
-        errorText = null
+    fun createKey() = launchTask {
+        myKeyId = keys.generate("", KeyAlgorithm.EC)
     }
 
-    fun deriveSharedKey() {
-        errorText = null
-        val myKp = myKeyPair
-        if (myKp == null) {
-            errorText = "Сначала сгенерируй свой ключ"
-            return
+    fun agree() {
+        val myKey = keys.findMyKeyById(myKeyId)
+        if (myKey == null) { error = "Выбери или создай свой EC-ключ"; return }
+        val theirs = peer.publicKey
+        if (theirs == null) { error = peer.pasteProblem ?: "Выбери или вставь ключ собеседника"; return }
+        launchTask {
+            val priv = keys.privateKey(myKey.id)
+            val k = withContext(Dispatchers.Default) { EcdhKeyExchange.deriveSharedKey(priv, myKey.publicKey, theirs) }
+            sharedKey?.fill(0)
+            sharedKey = k
+            agreedFor = myKeyId to peer.fingerprint
+            agreedWith = peer.displayName
+            safetyCode = EcdhKeyExchange.safetyCode(myKey.publicKey, theirs)
         }
-        sharedKey = try {
-            val theirPublicKey = KeyCodec.decodePublicKey(theirPublicKeyInput.trim(), "EC")
-            EcdhKeyExchange.deriveSharedAesKey(myKp.private, theirPublicKey)
-        } catch (e: Exception) {
-            errorText = "Некорректный публичный ключ собеседника"
-            null
+    }
+
+    fun encrypt() = withKey { key ->
+        require(inputText.isNotEmpty()) { "Введи сообщение" }
+        RawKeyCipher.encrypt(algorithm, inputText, key)
+    }
+
+    fun decrypt() = withKey { key ->
+        require(inputText.isNotBlank()) { "Вставь шифротекст" }
+        // Пробуем выбранный алгоритм, затем остальные — собеседник мог выбрать другой.
+        val algs = listOf(algorithm) + AeadAlgorithm.supported().filter { it != algorithm }
+        var last: Exception? = null
+        for (a in algs) {
+            try {
+                return@withKey RawKeyCipher.decrypt(a, inputText, key)
+            } catch (e: Exception) {
+                last = e
+            }
         }
+        throw IllegalArgumentException("Не удалось расшифровать: другой ключ или сообщение повреждено", last)
     }
 
-    fun encrypt() = runOperation {
-        val key = sharedKey ?: error("Сначала согласуй общий ключ с собеседником")
-        AesCipher.encrypt(inputText, key)
+    private fun withKey(op: (ByteArray) -> String) {
+        val key = sharedKey
+        if (key == null || !isAgreed) { error = "Сначала согласуй общий ключ (шаг 2)"; return }
+        guard { op(key) }?.let { outputText = it }
     }
 
-    fun decrypt() = runOperation {
-        val key = sharedKey ?: error("Сначала согласуй общий ключ с собеседником")
-        AesCipher.decrypt(inputText, key)
+    fun useOutputAsInput() {
+        if (outputText.isNotEmpty()) { inputText = outputText; outputText = "" }
     }
 
-    private inline fun runOperation(block: () -> String) {
-        errorText = null
-        outputText = try {
-            block()
-        } catch (e: Exception) {
-            errorText = "Ошибка: ${e.message}"
-            ""
-        }
+    override fun onCleared() {
+        sharedKey?.fill(0)
+        super.onCleared()
     }
 }

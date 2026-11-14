@@ -1,0 +1,18 @@
+# Gradle
+.gradle/
+**/build/
+
+# Android Studio / IntelliJ IDEA
+*.iml
+.idea/
+**/.idea/
+
+# Local configuration
+local.properties
+agent/.env
+
+# Generated files
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
